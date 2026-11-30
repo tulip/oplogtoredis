@@ -9,7 +9,7 @@ buildGoModule {
   '';
 
   # update: set value to an empty string and run `nix build`. This will download Go, fetch the dependencies and calculates their hash.
-  vendorHash = "sha256-soVaeAVm6ugZz+U4KjZdgjJSznxbacAsGgEq/beXyGg=";
+  vendorHash = "sha256-lz2YIB72w9uytW35UAUt1HJec9MFBddOHTLA7eMHJlE=";
 
   nativeBuildInputs = [ installShellFiles ];
   doCheck = false;
