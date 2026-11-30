@@ -9,10 +9,6 @@ import (
 	"path/filepath"
 	"time"
 
-	// We import the old mgo.v2 package in addition to the globalsign/mgo fork
-	// -- juju/replicaset still uses mgo.v2 instead of globalsign/mgo
-	legacymgo "github.com/juju/mgo/v2"
-	"github.com/juju/replicaset"
 	"go.mongodb.org/mongo-driver/mongo"
 	"go.mongodb.org/mongo-driver/mongo/options"
 	"go.mongodb.org/mongo-driver/mongo/readpref"
@@ -63,44 +59,44 @@ func (server *MongoServer) Start() {
 	log.Print("Started up Mongo servers")
 
 	if !server.replSetInitialized {
-		// initialize replica set
-		client := server.clientNoReplLegacyMgo()
+		// initialize replica set, talking to the first node directly since the
+		// set doesn't exist yet
+		client := connectDirect("127.0.0.1:27001")
+		defer func() { _ = client.Disconnect(context.Background()) }()
 
 		// Initiate
-		err := replicaset.Initiate(client, "127.0.0.1:27001", "test", map[string]string{})
+		err := initiateReplSet(client, "127.0.0.1:27001")
 		if err != nil {
 			panic("Error initiating replica set: " + err.Error())
 		}
 		log.Print("Finished initiating replicaset")
 
+		// Adding members and reconfiguring both need the primary
+		err = waitForPrimary(client)
+		if err != nil {
+			panic("Error waiting for primary after initiating replica set: " + err.Error())
+		}
+
 		// Add first member - need to add them one at a time in mongo 4.4
-		err = replicaset.Add(client, replicaset.Member{
-			Address: "127.0.0.1:27002"})
+		err = reconfigReplSet(client, 2, []string{"127.0.0.1:27001", "127.0.0.1:27002"})
 		if err != nil {
 			panic("Error adding replica set member 27002: " + err.Error())
 		}
-		// Add second member - need to add them one at a time in mongo 4.4
-		err = replicaset.Add(client, replicaset.Member{
-			Address: "127.0.0.1:27003"})
+		// Add second member - need to add them one at a time in mongo
+		err = reconfigReplSet(client, 3, []string{"127.0.0.1:27001", "127.0.0.1:27002", "127.0.0.1:27003"})
 		if err != nil {
 			panic("Error adding replica set member 27003: " + err.Error())
 		}
 		log.Print("Finished adding members")
 
 		// Wait for everything to be ready
-		err = replicaset.WaitUntilReady(client, 60)
+		status, err := waitUntilReplSetReady(client, 3)
 		if err != nil {
 			panic("Error waiting for replica set ready after initialization: " + err.Error())
 		}
 		log.Print("Finished waiting for replicaset ready")
 
-		// Print the status
-		status, err := replicaset.CurrentStatus(client)
-		if err != nil {
-			panic("Error getting status: " + err.Error())
-		}
-
-		log.Printf("Initialized replica set: %#v", status)
+		log.Printf("Initialized replica set: %s", status)
 		server.replSetInitialized = true
 	}
 }
@@ -142,40 +138,6 @@ func (server *MongoServer) Client() *mongo.Client {
 	return client
 }
 
-// clientLegacyMgo returns a legacymgo.Session configured to talk to the
-// replica set
-func (server *MongoServer) clientLegacyMgo() *legacymgo.Session {
-	dialInfo, err := legacymgo.ParseURL(server.Addr)
-	if err != nil {
-		panic("Error parsing mongo URL: " + err.Error())
-	}
-
-	dialInfo.Timeout = 5 * time.Second
-	client, err := legacymgo.DialWithInfo(dialInfo)
-
-	if err != nil {
-		panic("Error creating Mongo client (legacy mgo): " + err.Error())
-	}
-
-	return client
-}
-
-// clientNoReplLegacyMgo returns a legacymgo.Session configured to talk to one
-// of the nodes
-func (server *MongoServer) clientNoReplLegacyMgo() *legacymgo.Session {
-	client, err := legacymgo.DialWithInfo(&legacymgo.DialInfo{
-		Addrs:   []string{"127.0.0.1:27001"},
-		Direct:  true,
-		Timeout: 5 * time.Second,
-	})
-
-	if err != nil {
-		panic("Error creating Mongo client (legacy mgo, no repl): " + err.Error())
-	}
-
-	return client
-}
-
 // Stop shuts down the Mongo server
 func (server *MongoServer) Stop() {
 	if err := server.node1.Process.Kill(); err != nil {
@@ -198,10 +160,10 @@ func (server *MongoServer) Stop() {
 
 // StepDown triggers a step-down of the primary
 func (server *MongoServer) StepDown() {
-	client := server.clientLegacyMgo()
+	client := server.Client()
+	defer func() { _ = client.Disconnect(context.Background()) }()
 
-	// Do the stepdown
-	err := replicaset.StepDownPrimary(client)
+	err := stepDownPrimary(client)
 	if err != nil {
 		panic("Error triggering stepdown: " + err.Error())
 	}
